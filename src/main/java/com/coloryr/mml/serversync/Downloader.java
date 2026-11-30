@@ -10,6 +10,7 @@ import java.net.URLConnection;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -286,29 +287,25 @@ final class Downloader {
         // 镜像与清单地址一起交给本轮：镜像取不到就当场换下一个，不必再来一轮重试
         List<Candidate> candidates = mirrorUrls(url);
         IOException last = null;
-        try {
-            for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
-                try {
-                    return downloadOnce(candidates, target, temp, sha1, sha256);
-                } catch (VerifyException e) {
-                    // 文件下完了但哈希不对（常见于传输中断、只收到半截）：换一次连接也没用
-                    throw e;
-                } catch (IOException e) {
-                    last = e;
-                    if (attempt < DOWNLOAD_ATTEMPTS) {
-                        if (!quiet) {
-                            Log.info(Text.of(Msg.DOWNLOAD_RETRY, attempt, target.getFileName(),
-                                    describe(e)));
-                        }
-                        sleep(400L * attempt);
+        for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
+            try {
+                return downloadOnce(candidates, target, temp, sha1, sha256);
+            } catch (VerifyException e) {
+                // 文件下完了但哈希不对（常见于传输中断、只收到半截）：换一次连接也没用
+                throw e;
+            } catch (IOException e) {
+                last = e;
+                if (attempt < DOWNLOAD_ATTEMPTS) {
+                    if (!quiet) {
+                        Log.info(Text.of(Msg.DOWNLOAD_RETRY, attempt, target.getFileName(),
+                                describe(e)));
                     }
+                    sleep(400L * attempt);
                 }
             }
-            throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
-        } finally {
-            // 成功时临时文件已被移走；失败、取消、线程被中断都不能留下半截文件
-            Files.deleteIfExists(temp);
         }
+        // 失败时保留 .part：下次从断点接着下
+        throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
     }
 
     /**
@@ -354,59 +351,133 @@ final class Downloader {
     /** 从一个地址下载一次；回落到清单地址时记一笔，收尾时汇总 */
     private boolean downloadFrom(String url, Path target, Path temp, String sha1, String sha256,
                                  boolean manifestFallback) throws IOException {
-        Files.deleteIfExists(temp);
+        // 断点续传：本地已有 .part 就带 Range 从断点接着下；服务端不支持时整份重来
+        long offset = Files.isRegularFile(temp) ? Files.size(temp) : 0;
+        URLConnection connection = openDownload(url, offset);
+        boolean append = false;
+        long total = -1;
+        if (connection instanceof HttpURLConnection) {
+            HttpURLConnection http = (HttpURLConnection) connection;
+            int code = http.getResponseCode();
+            if (code == 416) {
+                // 本地 .part 已经不比远端小（上次写满但没来得及校验）：作废重下
+                http.disconnect();
+                Files.deleteIfExists(temp);
+                offset = 0;
+                connection = openDownload(url, 0);
+                http = (HttpURLConnection) connection;
+                code = http.getResponseCode();
+            }
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                append = offset > 0;
+                long remaining = http.getContentLengthLong();
+                total = remaining > 0 ? offset + remaining : -1;
+            } else if (code == HttpURLConnection.HTTP_OK) {
+                // 服务端不支持 Range，或本来就是从头下
+                append = false;
+                total = http.getContentLengthLong();
+            } else {
+                throw new IOException("HTTP " + code + ": " + url);
+            }
+        }
+        if (!append && offset > 0) {
+            Files.deleteIfExists(temp);
+            offset = 0;
+        }
         MessageDigest sha1Digest = digest("SHA-1");
         MessageDigest sha256Digest = digest("SHA-256");
-        try {
-            URLConnection connection = open(url, Collections.<String, String>emptyMap(), false);
-            // 服务端强行压缩时长度是压缩后的，进度按"未知总长"显示，免得百分比超 100
-            long total = isGzip(connection.getContentEncoding()) ? -1 : connection.getContentLengthLong();
-            long done = 0;
-            long lastDone = 0;
-            long lastTime = System.nanoTime();
-            try (InputStream input = body(connection);
-                 OutputStream output = Files.newOutputStream(temp)) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = input.read(buffer)) >= 0) {
-                    // 每读一块就查一次：取消要立刻停，暂停要立刻停住（不再等 1MB 边界）
-                    Cancels.check();
-                    output.write(buffer, 0, read);
-                    if (!sha1.isEmpty()) {
-                        sha1Digest.update(buffer, 0, read);
-                    }
-                    if (!sha256.isEmpty()) {
-                        sha256Digest.update(buffer, 0, read);
-                    }
-                    done += read;
-                    long now = System.nanoTime();
-                    if (!quiet && now - lastTime >= REPORT_INTERVAL) {
-                        report(target, done, total, done - lastDone, now - lastTime);
-                        lastDone = done;
-                        lastTime = now;
-                    }
+        if (append && offset > 0) {
+            // 续传时先把已有的一段喂给摘要，最后才能核对整件哈希
+            updateDigests(temp, sha1Digest, sha256Digest);
+        }
+        long done = append && offset > 0 ? offset : 0;
+        long lastDone = done;
+        long lastTime = System.nanoTime();
+        try (InputStream input = body(connection);
+             OutputStream output = append && offset > 0
+                     ? Files.newOutputStream(temp, StandardOpenOption.APPEND)
+                     : Files.newOutputStream(temp, StandardOpenOption.CREATE,
+                             StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                // 每读一块就查一次：取消要立刻停，暂停要立刻停住（不再等 1MB 边界）
+                Cancels.check();
+                output.write(buffer, 0, read);
+                if (!sha1.isEmpty()) {
+                    sha1Digest.update(buffer, 0, read);
+                }
+                if (!sha256.isEmpty()) {
+                    sha256Digest.update(buffer, 0, read);
+                }
+                done += read;
+                long now = System.nanoTime();
+                if (!quiet && now - lastTime >= REPORT_INTERVAL) {
+                    report(target, done, total, done - lastDone, now - lastTime);
+                    lastDone = done;
+                    lastTime = now;
                 }
             }
-            if (!sha1.isEmpty() && !hex(sha1Digest.digest()).equalsIgnoreCase(sha1)) {
-                throw new VerifyException(Text.of(Msg.SHA1_MISMATCH) + target);
-            }
-            if (!sha256.isEmpty() && !hex(sha256Digest.digest()).equalsIgnoreCase(sha256)) {
-                throw new VerifyException(Text.of(Msg.SHA256_MISMATCH) + target);
-            }
-            try {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-            if (manifestFallback) {
-                mirrorMisses.incrementAndGet();
-            }
-            if (!quiet) {
-                Log.info("[down] " + target);
-            }
-            return true;
-        } finally {
+        }
+        if (!sha1.isEmpty() && !hex(sha1Digest.digest()).equalsIgnoreCase(sha1)) {
+            // 内容已经下全但对不上：留着只会让下次继续错误续传
             Files.deleteIfExists(temp);
+            throw new VerifyException(Text.of(Msg.SHA1_MISMATCH) + target);
+        }
+        if (!sha256.isEmpty() && !hex(sha256Digest.digest()).equalsIgnoreCase(sha256)) {
+            Files.deleteIfExists(temp);
+            throw new VerifyException(Text.of(Msg.SHA256_MISMATCH) + target);
+        }
+        try {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (manifestFallback) {
+            mirrorMisses.incrementAndGet();
+        }
+        if (!quiet) {
+            Log.info("[down] " + target);
+        }
+        return true;
+    }
+
+    /**
+     * 打开一个文件下载连接；给了断点就带 Range 头，状态码交给调用方判断。
+     *
+     * - `text`: 地址
+     * - `offset`: 已下载字节数；0 表示从头下
+     */
+    private static URLConnection openDownload(String text, long offset) throws IOException {
+        URL url;
+        try {
+            url = new URL(text);
+        } catch (IOException e) {
+            throw new IOException(Text.of(Msg.INVALID_DOWNLOAD_URL) + text, e);
+        }
+        URLConnection connection = url.openConnection();
+        connection.setConnectTimeout((int) CONNECT_TIMEOUT);
+        connection.setReadTimeout((int) READ_TIMEOUT);
+        connection.setRequestProperty("User-Agent", "MML-ServerSync/1.0");
+        if (offset > 0) {
+            connection.setRequestProperty("Range", "bytes=" + offset + "-");
+        }
+        if (connection instanceof HttpURLConnection) {
+            ((HttpURLConnection) connection).setInstanceFollowRedirects(true);
+        }
+        return connection;
+    }
+
+    /** 把已有的下载片段喂进摘要，用于续传后的整件校验 */
+    private static void updateDigests(Path file, MessageDigest sha1Digest,
+                                      MessageDigest sha256Digest) throws IOException {
+        try (InputStream input = Files.newInputStream(file)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                sha1Digest.update(buffer, 0, read);
+                sha256Digest.update(buffer, 0, read);
+            }
         }
     }
 
@@ -433,45 +504,47 @@ final class Downloader {
         Files.createDirectories(target.toAbsolutePath().normalize().getParent());
         Path temp = target.resolveSibling(target.getFileName().toString() + ".part");
         List<Candidate> candidates = mirrorUrls(url);
-        try {
-            for (int position = 0; position < candidates.size(); position++) {
-                Candidate candidate = candidates.get(position);
-                if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
-                    continue;
+        for (int position = 0; position < candidates.size(); position++) {
+            Candidate candidate = candidates.get(position);
+            if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
+                continue;
+            }
+            boolean more = position + 1 < candidates.size();
+            boolean manifestFallback = !more && candidates.size() > 1;
+            boolean whole = entry.owner().isWholeFile(candidate.url);
+            try {
+                boolean downloaded = whole
+                        ? downloadFrom(candidate.url, target, temp, sha1, sha256, manifestFallback)
+                        : downloadChunked(entry, candidate.url, target, temp, sha1, sha256,
+                                manifestFallback);
+                if (candidate.mirrorIndex >= 0) {
+                    recordMirror(candidate.mirrorIndex, true);
                 }
-                boolean more = position + 1 < candidates.size();
-                boolean manifestFallback = !more && candidates.size() > 1;
-                boolean whole = entry.owner().isWholeFile(candidate.url);
-                try {
-                    boolean downloaded = whole
-                            ? downloadFrom(candidate.url, target, temp, sha1, sha256, manifestFallback)
-                            : downloadChunked(entry, candidate.url, target, temp, sha1, sha256,
-                                    manifestFallback);
-                    if (candidate.mirrorIndex >= 0) {
-                        recordMirror(candidate.mirrorIndex, true);
-                    }
-                    return downloaded;
-                } catch (IOException e) {
-                    // 片缺失、哈希不符、403/451 这类都换下一个候选：分片布局只有镜像才提供
-                    if (candidate.mirrorIndex >= 0) {
-                        recordMirror(candidate.mirrorIndex, false);
-                    }
-                    if (!more) {
-                        break;
-                    }
-                    if (!quiet) {
-                        Log.info(Text.of(Msg.MIRROR_FAILED_FALLBACK, candidate.url, describe(e)));
-                    }
+                return downloaded;
+            } catch (IOException e) {
+                // 片缺失、哈希不符、403/451 这类都换下一个候选：分片布局只有镜像才提供
+                if (!whole) {
+                    // 分片残留不能留：否则整件续传会把它当成前缀
+                    Files.deleteIfExists(temp);
+                }
+                if (candidate.mirrorIndex >= 0) {
+                    recordMirror(candidate.mirrorIndex, false);
+                }
+                if (!more) {
+                    break;
+                }
+                if (!quiet) {
+                    Log.info(Text.of(Msg.MIRROR_FAILED_FALLBACK, candidate.url, describe(e)));
                 }
             }
-            // 分片这条路走不通：原地址整件下载，与分片无关，能下就一定能用
-            if (!quiet) {
-                Log.info(Text.of(Msg.CHUNK_FALLBACK_WHOLE, target));
-            }
-            return downloadFrom(url, target, temp, sha1, sha256, false);
-        } finally {
-            Files.deleteIfExists(temp);
         }
+        // 分片这条路走不通：原地址整件下载，与分片无关，能下就一定能用。
+        // 先清掉分片残留，否则整件续传会把片数据当成前缀
+        Files.deleteIfExists(temp);
+        if (!quiet) {
+            Log.info(Text.of(Msg.CHUNK_FALLBACK_WHOLE, target));
+        }
+        return downloadFrom(url, target, temp, sha1, sha256, false);
     }
 
     /**

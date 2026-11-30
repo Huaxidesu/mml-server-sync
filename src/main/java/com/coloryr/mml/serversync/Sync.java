@@ -1878,15 +1878,7 @@ final class Sync {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            // 被取消的下载来不及走自己的清理（线程被打断、进程可能马上退出），这里兜底删一遍
-            for (DownloadTask task : tasks) {
-                try {
-                    Files.deleteIfExists(task.target.resolveSibling(
-                            task.target.getFileName().toString() + ".part"));
-                } catch (IOException ignored) {
-                    // 删不掉只是留个临时文件，下次同步会覆盖
-                }
-            }
+            // 半截文件保留：下次启动按 Range 续传；校验不过的会在下载器里自己删掉
         }
         return finished.get();
     }
