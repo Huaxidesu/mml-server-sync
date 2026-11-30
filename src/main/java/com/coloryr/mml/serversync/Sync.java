@@ -314,7 +314,8 @@ final class Sync {
                 // 空包 + 覆盖 = 显式删除该目录（发布端用它替代「删条目」）。
                 // 启用屏蔽规则时整目录删除无法保证「屏蔽项不动」，按约定不执行。
                 if (canRemoveDirectory(plan.item.dir)) {
-                    Fs.deleteDirectory(target);
+                    // 与 MML 的墓碑包一致：整目录移入回收站，误删还能捞回来
+                    Fs.deleteToTrash(target);
                     info(Text.of(Msg.EMPTY_ARCHIVE_REMOVES_DIR, plan.item.dir));
                 }
             } else {
@@ -1265,7 +1266,8 @@ final class Sync {
         // 归档是「整包替换目录」的语义，不属于逐文件删除：这里始终按旧行为清空。
         // 旁文件可用时保留屏蔽项；不可用时按旧行为整目录清空，兼容其他整合包的 zip 用法。
         if (!rulesAvailable || rules.ignoreCount() == 0) {
-            Fs.deleteDirectory(target);
+            // 整目录覆盖前先移入回收站，与 MML 的 Over 行为一致
+            Fs.deleteToTrash(target);
             return;
         }
         int kept = Fs.deleteDirectory(target, options.gameDir, key -> rules.isIgnored(key));
@@ -1314,7 +1316,7 @@ final class Sync {
         for (String dir : dirs) {
             Path target = Fs.resolveSafe(options.gameDir, dir);
             if (Files.exists(target)) {
-                Fs.deleteDirectory(target);
+                Fs.deleteToTrash(target);
                 info(Text.of(Msg.REMOVING_OLD_DIR, dir));
             }
         }

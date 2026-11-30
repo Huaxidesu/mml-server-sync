@@ -21,6 +21,9 @@ import java.util.zip.ZipFile;
 
 /** 清单路径、删除与 zip 解压的安全工具。 */
 final class Fs {
+    /** 回收站不可用（headless、JDK 8、系统不支持）时置位，之后不再尝试 */
+    private static volatile boolean trashUnavailable;
+
     private Fs() {}
 
     static Path normalizeRelative(String raw) throws IOException {
@@ -92,6 +95,74 @@ final class Fs {
             out.append(part);
         }
         return out.toString().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 删除目录或文件：优先移入系统回收站，系统不支持时退回直接删除。
+     *
+     * 与 MML 原生同步的 `move_to_trash` 对齐：误删还能从回收站捞回来。
+     *
+     * - `target`: 目标目录或文件
+     */
+    static void deleteToTrash(Path target) throws IOException {
+        if (!Files.exists(target)) {
+            return;
+        }
+        if (moveToTrash(target)) {
+            return;
+        }
+        if (Files.isDirectory(target)) {
+            deleteDirectory(target);
+        } else {
+            Files.deleteIfExists(target);
+        }
+    }
+
+    /**
+     * 尝试把目录或文件移入系统回收站。
+     *
+     * Java 9+ 的 `Desktop.moveToTrash` 反射调用：编译目标是 Java 8，不能直接引用；
+     * 没有图形环境、系统不支持（如多数 Linux 桌面）或调用失败时返回 false，
+     * 由调用方退回直接删除。结果按进程缓存，失败后不再反复尝试。
+     *
+     * - `target`: 目标目录或文件
+     *
+     * # 返回值
+     *
+     * 真的移入回收站时返回 true
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static boolean moveToTrash(Path target) {
+        if (trashUnavailable || !Files.exists(target)) {
+            return false;
+        }
+        try {
+            Class<?> desktopClass = Class.forName("java.awt.Desktop");
+            Object desktop = desktopClass.getMethod("getDesktop").invoke(null);
+            if (desktop == null) {
+                trashUnavailable = true;
+                return false;
+            }
+            Class<?> actionClass = Class.forName("java.awt.Desktop$Action");
+            Object action = Enum.valueOf((Class<Enum>) actionClass, "MOVE_TO_TRASH");
+            Object supported = desktopClass.getMethod("isSupported", actionClass)
+                    .invoke(desktop, action);
+            if (!Boolean.TRUE.equals(supported)) {
+                trashUnavailable = true;
+                return false;
+            }
+            Object result = desktopClass.getMethod("moveToTrash", java.io.File.class)
+                    .invoke(desktop, target.toFile());
+            if (Boolean.TRUE.equals(result)) {
+                return true;
+            }
+            trashUnavailable = true;
+            return false;
+        } catch (Throwable e) {
+            // 无图形环境（headless）、安卓启动器的 AWT 未就绪、JDK 8 没有这个方法
+            trashUnavailable = true;
+            return false;
+        }
     }
 
     static void deleteDirectory(Path dir) throws IOException {
