@@ -128,10 +128,25 @@ rsync -av --delete mobile/server.json.chunks.json mobile/chunks/ \
   不通过就跳过并删掉坏包，回退到当前版本。
 - 换索引：`--update-index <URL>`、`-Dmml.serverSync.updateIndex=...`、
   `MML_SERVER_SYNC_INDEX=...`；本地调试可用 `file:///D:/.../index.json`。
+- **多源回落**：索引可以写多个地址，按顺序尝试，前一个取不到（连不上、返回网页、
+  不是 JSON、缺 `version` / `url`）才用下一个。命令行与系统属性 / 环境变量用逗号分隔，
+  jar 同目录 `mml-server-sync-index.txt` 一行一个。某个源明确答复「已是最新」时立即停止，
+  不再问后面的源。全部取不到时只逐条记日志，不影响同步。
+
+  推荐把国内镜像写在第一行、主索引库写在第二行：
+
+  ```text
+  https://gitee.com/huaxixinaya/mml_server_instance/raw/main/index.json
+  https://git.dafeimao.net/huaxidesu/mml-server-sync/raw/branch/main/index.json
+  ```
+
+  两个库的内容相同，任一个更新后把同一份 `index.json` 与更新包 jar 推到两边即可。
+  没有配置文件时才回落到 GitHub Release，因此**默认源始终是最后的选择**，不会被镜像覆盖。
 - 关掉自更新：`--no-update`、`-Dmml.serverSync.update=false`、`MML_SERVER_SYNC_NO_UPDATE=1`。
 - 索引必须是 JSON：地址被指到网页（常见于域名首页）时只记一行
   `更新索引返回的是网页而不是 JSON，跳过自更新`，不影响同步。
 - 任何一步失败只记一行日志，不影响同步本身。
 
-清单源与自更新索引没有关系：索引管的是**程序**升级，清单源管的是**资源**。前者只认一条地址
-（`index.json`），后者可以有多条并自动切换，详见 [sync.md](sync.md#清单源与切换)。
+清单源与自更新索引没有关系：索引管的是**程序**升级，清单源管的是**资源**，
+两者都支持写多个地址并按顺序切换，只是查找位置与文件名不同。清单源的写法见
+[sync.md](sync.md#清单源与切换)。

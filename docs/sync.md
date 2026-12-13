@@ -20,7 +20,7 @@
 1. `--source`、`-Dmml.serverSync.sources`、`MML_SERVER_SYNC_SOURCES`（可重复 / 逗号分隔）；
 2. 源列表文件 `mml-server-sync-sources.txt`，查找位置与自更新索引相同
    （原始 jar 同目录 → 当前 jar 同目录 → 当前工作目录）；一行一个地址，`#` 开头为注释，
-   **多行全部生效**（与自更新索引只认第一条不同）；
+   多行全部生效（自更新索引同样是多行全部生效，见 [build.md](build.md#自更新)）；
 3. `--manifest` 或 javaagent 参数里的地址，作为最后的默认源。
 
 按顺序逐个尝试，第一个取得到的源胜出；全部失败才按「清单拉取失败」处理

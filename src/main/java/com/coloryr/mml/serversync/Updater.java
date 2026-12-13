@@ -98,52 +98,33 @@ final class Updater {
             Log.info(Text.of(Msg.NOT_RUNNING_FROM_A_JAR_SKIPPING_SELF_UPDATE));
             return;
         }
-        String index = indexText == null ? "" : indexText.trim();
-        if (index.isEmpty()) {
-            index = systemIndex();
+        List<String> candidates = indexCandidates(indexText);
+        IndexEntry entry = null;
+        for (int position = 0; position < candidates.size(); position++) {
+            String index = candidates.get(position);
+            boolean more = position + 1 < candidates.size();
+            IndexResult result = readIndex(index);
+            if (result.entry != null) {
+                entry = result.entry;
+                break;
+            }
+            if (result.upToDate) {
+                // 有源明确答复「已是最新」就停下，不再问后面的源
+                return;
+            }
+            if (!more) {
+                // 全部候选都取不到：前面每个失败原因都已逐条记过日志
+                return;
+            }
+            Log.info(Text.of(Msg.UPDATE_INDEX_TRY_NEXT, candidates.get(position + 1)));
         }
-        if (index.isEmpty()) {
-            index = configIndex();
-        }
-        if (index.isEmpty()) {
-            index = DEFAULT_INDEX;
-            Log.info(Text.of(Msg.UPDATE_INDEX_DEFAULT_USED, index));
-        }
-        byte[] body;
-        try {
-            body = fetch(index);
-        } catch (IOException e) {
-            Log.info(Text.of(Msg.UPDATE_INDEX_UNAVAILABLE_REASON, index, describe(e)));
+        if (entry == null) {
             return;
         }
-        if (looksLikeHtml(body)) {
-            // 索引地址被指到网页（常见于域名首页）时说清楚，别只报一个 JSON 字符错
-            Log.info(Text.of(Msg.UPDATE_INDEX_IS_A_WEB_PAGE_SKIPPING, index));
-            return;
-        }
-        Map<String, Object> root;
-        try {
-            root = Json.map(Json.parse(body));
-        } catch (IOException e) {
-            Log.info(Text.of(Msg.UPDATE_INDEX_UNAVAILABLE_REASON, index, describe(e)));
-            return;
-        }
-        if (root == null) {
-            Log.info(Text.of(Msg.UPDATE_INDEX_IS_NOT_A_JSON_OBJECT_SKIPPING));
-            return;
-        }
-        String version = Json.string(root, "version", "Version").trim();
-        // 允许相对地址：index.json 与 jar 放同一个目录时，整包传到哪都能用
-        String url = resolveUrl(index, Json.string(root, "url", "Url").trim());
-        String sha1 = Json.string(root, "sha1", "Sha1").trim();
-        String sha256 = Json.string(root, "sha256", "Sha256").trim();
-        if (version.isEmpty() || url.isEmpty()) {
-            Log.info(Text.of(Msg.UPDATE_INDEX_IS_MISSING_VERSION_URL_SKIPPING));
-            return;
-        }
-        if (compare(version, Main.VERSION) <= 0) {
-            return;
-        }
+        String version = entry.version;
+        String url = entry.url;
+        String sha1 = entry.sha1;
+        String sha256 = entry.sha256;
         Path dir = updateDir(jar);
         Path target = dir.resolve(FILE_PREFIX + safeVersion(version) + FILE_SUFFIX);
         if (Files.isRegularFile(target) && sameFile(target, sha1, sha256)) {
@@ -156,6 +137,146 @@ final class Updater {
         writeSidecar(target, SHA256_SIDECAR, sha256);
         prune(dir, target);
         Log.info(Text.of(Msg.UPDATER_DOWNLOADED, target));
+    }
+
+    /**
+     * 索引候选地址，按尝试顺序排列。
+     *
+     * 优先级与单源时一致（命令行 > 系统属性 / 环境变量 > 配置文件），区别只在于
+     * 每一级都可以写多个地址：显式指定与配置文件里按行书写，系统属性与环境变量
+     * 用逗号或分号分隔。显式指定了地址就只用显式的那组，不再混入配置文件；
+     * 一组都写不出来时才回落到默认地址。
+     *
+     * # 参数
+     *
+     * - indexText: 命令行给出的索引地址，可含多个；空串表示未指定
+     *
+     * # 返回值
+     *
+     * 待尝试的索引地址；至少有默认地址一项
+     */
+    private static List<String> indexCandidates(String indexText) {
+        List<String> explicit = split(indexText);
+        if (explicit.isEmpty()) {
+            explicit = split(systemIndex());
+        }
+        if (!explicit.isEmpty()) {
+            return explicit;
+        }
+        List<String> fromFile = configIndexes();
+        if (!fromFile.isEmpty()) {
+            return fromFile;
+        }
+        List<String> fallback = new ArrayList<>();
+        fallback.add(DEFAULT_INDEX);
+        Log.info(Text.of(Msg.UPDATE_INDEX_DEFAULT_USED, DEFAULT_INDEX));
+        return fallback;
+    }
+
+    /**
+     * 拉一个索引并解析出下载信息。
+     *
+     * 失败原因逐条记日志后返回空结果，由调用方决定是否换下一个源。
+     *
+     * # 参数
+     *
+     * - index: 索引地址
+     *
+     * # 返回值
+     *
+     * 解析结果；没有可用下载信息时两项都不成立
+     */
+    private static IndexResult readIndex(String index) {
+        byte[] body;
+        try {
+            body = fetch(index);
+        } catch (IOException e) {
+            Log.info(Text.of(Msg.UPDATE_INDEX_UNAVAILABLE_REASON, index, describe(e)));
+            return IndexResult.FAILED;
+        }
+        if (looksLikeHtml(body)) {
+            // 索引地址被指到网页（常见于域名首页）时说清楚，别只报一个 JSON 字符错
+            Log.info(Text.of(Msg.UPDATE_INDEX_IS_A_WEB_PAGE_SKIPPING, index));
+            return IndexResult.FAILED;
+        }
+        Map<String, Object> root;
+        try {
+            root = Json.map(Json.parse(body));
+        } catch (IOException e) {
+            Log.info(Text.of(Msg.UPDATE_INDEX_UNAVAILABLE_REASON, index, describe(e)));
+            return IndexResult.FAILED;
+        }
+        if (root == null) {
+            Log.info(Text.of(Msg.UPDATE_INDEX_IS_NOT_A_JSON_OBJECT_SKIPPING));
+            return IndexResult.FAILED;
+        }
+        String version = Json.string(root, "version", "Version").trim();
+        // 允许相对地址：index.json 与 jar 放同一个目录时，整包传到哪都能用
+        String url = resolveUrl(index, Json.string(root, "url", "Url").trim());
+        String sha1 = Json.string(root, "sha1", "Sha1").trim();
+        String sha256 = Json.string(root, "sha256", "Sha256").trim();
+        if (version.isEmpty() || url.isEmpty()) {
+            Log.info(Text.of(Msg.UPDATE_INDEX_IS_MISSING_VERSION_URL_SKIPPING));
+            return IndexResult.FAILED;
+        }
+        if (compare(version, Main.VERSION) <= 0) {
+            return IndexResult.UP_TO_DATE;
+        }
+        return new IndexResult(new IndexEntry(version, url, sha1, sha256), false);
+    }
+
+    /** 逗号或分号分隔的多个地址 */
+    private static List<String> split(String value) {
+        List<String> out = new ArrayList<>();
+        if (value == null) {
+            return out;
+        }
+        for (String part : value.split("[,;]")) {
+            add(out, part);
+        }
+        return out;
+    }
+
+    /** 去空白后加入，重复项只保留第一次出现 */
+    private static void add(List<String> target, String value) {
+        if (value == null) {
+            return;
+        }
+        String text = value.trim();
+        if (text.isEmpty() || target.contains(text)) {
+            return;
+        }
+        target.add(text);
+    }
+
+    /** 一个索引里读出的下载信息 */
+    private static final class IndexEntry {
+        final String version;
+        final String url;
+        final String sha1;
+        final String sha256;
+
+        IndexEntry(String version, String url, String sha1, String sha256) {
+            this.version = version;
+            this.url = url;
+            this.sha1 = sha1;
+            this.sha256 = sha256;
+        }
+    }
+
+    /** 单个索引源的解析结果 */
+    private static final class IndexResult {
+        static final IndexResult FAILED = new IndexResult(null, false);
+        static final IndexResult UP_TO_DATE = new IndexResult(null, true);
+
+        final IndexEntry entry;
+        /** 这个源明确答复「已是最新」，不必再问后面的源 */
+        final boolean upToDate;
+
+        IndexResult(IndexEntry entry, boolean upToDate) {
+            this.entry = entry;
+            this.upToDate = upToDate;
+        }
     }
 
     /**
@@ -178,35 +299,55 @@ final class Updater {
     }
 
     /**
-     * 读 jar 同目录的索引配置文件。
+     * 读 jar 同目录的索引配置文件，返回其中全部地址。
      *
-     * 找不到、读不了、内容为空都返回空串，由调用方回落到 {@link #DEFAULT_INDEX}。
-     * 只取第一条非空、非注释行，方便玩家直接手写或由整合包随包覆盖。
+     * 文件按行书写，空行与 # 开头的行忽略；同一个文件里的地址全部生效，
+     * 按书写顺序依次尝试。找到第一个含有效地址的文件就不再往下找目录，
+     * 与单源时「目录优先级高于文件内行序」的行为一致。
+     *
+     * 找不到、读不了、内容为空都返回空列表，由调用方回落到默认地址。
      *
      * # 返回值
      *
-     * 配置文件里的索引地址；未配置时是空串
+     * 配置文件里的索引地址；未配置时是空列表
      */
-    private static String configIndex() {
+    private static List<String> configIndexes() {
         for (Path dir : configDirs()) {
             Path file = dir.resolve(INDEX_FILE);
             if (!Files.isRegularFile(file)) {
                 continue;
             }
             try {
+                List<String> out = new ArrayList<>();
                 for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
                     String value = line.trim();
                     if (value.isEmpty() || value.startsWith("#")) {
                         continue;
                     }
-                    Log.info(Text.of(Msg.UPDATE_INDEX_FROM_FILE, file, value));
-                    return value;
+                    add(out, value);
                 }
+                if (out.isEmpty()) {
+                    continue;
+                }
+                Log.info(Text.of(Msg.UPDATE_INDEX_FROM_FILE, file, join(out)));
+                return out;
             } catch (IOException e) {
                 Log.info(Text.of(Msg.UPDATE_INDEX_FILE_UNREADABLE, file, describe(e)));
             }
         }
-        return "";
+        return new ArrayList<>();
+    }
+
+    /** 日志里把多个地址排成一行 */
+    private static String join(List<String> values) {
+        StringBuilder out = new StringBuilder();
+        for (String value : values) {
+            if (out.length() > 0) {
+                out.append("，");
+            }
+            out.append(value);
+        }
+        return out.toString();
     }
 
     /**
