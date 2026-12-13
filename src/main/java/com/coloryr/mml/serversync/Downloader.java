@@ -370,6 +370,9 @@ final class Downloader {
     private boolean downloadOnce(List<Candidate> candidates, Path target, Path temp,
                                 String sha1, String sha256) throws IOException {
         IOException last = null;
+        // 429 的预算按候选算：被限流时原地等闸门退避后重试同一个地址，
+        // 而不是立刻换到清单地址——换个地址一样会被限流，还会白白多打一次请求
+        int throttledAttempts = 0;
         for (int position = 0; position < candidates.size(); position++) {
             Candidate candidate = candidates.get(position);
             if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
@@ -386,8 +389,21 @@ final class Downloader {
                 }
                 return downloaded;
             } catch (IOException e) {
-                // 429 只说明请求太快，不代表这个地址的内容有问题，不计入镜像失效
-                if (candidate.mirrorIndex >= 0 && !isThrottled(e)) {
+                if (isThrottled(e)) {
+                    noteThrottled();
+                    if (++throttledAttempts < THROTTLE_ATTEMPTS) {
+                        position--;
+                        if (!quiet) {
+                            Log.info(Text.of(Msg.THROTTLE_RETRY, throttledAttempts,
+                                    target.getFileName(), describe(e)));
+                        }
+                        awaitThrottle();
+                        continue;
+                    }
+                    throw e;
+                }
+                // 429 已在上面的分支处理；其余失败才计入镜像失效
+                if (candidate.mirrorIndex >= 0) {
                     recordMirror(candidate.mirrorIndex, false);
                 }
                 if (!more) {

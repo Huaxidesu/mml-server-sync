@@ -309,6 +309,7 @@ enum Msg {
     CHUNK_PART_MISMATCH("分片校验不过: %s (%s)", "Chunk part failed verification: %s (%s)"),
     CHUNK_PART_EXHAUSTED("分片第 %s 片重试 %s 次仍取不到，换下一个候选: %s", "Chunk part %s still failing after %s retries; trying the next candidate: %s"),
     CHUNK_LAYOUT_UNAVAILABLE_FALLBACK("分片取不到，这个候选改试整件: %s (%s)", "Chunks unavailable at this candidate; retrying the whole file: %s (%s)"),
+    THROTTLE_RETRY("被限流（HTTP 429），退避后第 %s 次重试 %s: %s", "Rate limited (HTTP 429); retry %s for %s after backoff: %s"),
     THROTTLE_SLOWDOWN("发布站限流（HTTP 429），并发由 %s 降到 %s，退避 %.1f 秒", "Rate limited by the publish server (HTTP 429); concurrency %s -> %s, backing off %.1f s"),
     THROTTLE_RECOVER("限流退避结束，并发由 %s 回升到 %s", "Backoff over; concurrency %s -> %s"),
     THROTTLE_SUMMARY("本轮被限流 %s 次，降档 %s 次，最终并发 %s（初始 %s）", "Rate limited %s time(s), %s slowdown(s); final concurrency %s (initial %s)"),
