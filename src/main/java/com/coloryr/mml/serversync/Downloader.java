@@ -28,13 +28,23 @@ final class Downloader {
     private static final long REPORT_INTERVAL = 1_000_000_000L;
     /** 单个文件最多尝试次数：Connection reset 这类瞬时错误重试往往就好 */
     private static final int DOWNLOAD_ATTEMPTS = 3;
+    /** 被限流（429）时的额外尝试次数：退避由闸门统一控制，多给几次才能真正等到限流过去 */
+    private static final int THROTTLE_ATTEMPTS = 8;
     /** 连接超时，清单与文件下载共用的默认值 */
     static final long CONNECT_TIMEOUT = 20000L;
     /** 单次读超时，文件下载用的默认值 */
     static final long READ_TIMEOUT = 120000L;
+    /** 单片最多重试几次（不含首次）；弱网与限流下 8 MiB 的分片失败并不罕见 */
+    private static final int PART_ATTEMPTS = 4;
+    /** 单片重试的退避间隔，单位毫秒；超出序列长度时取最后一个值 */
+    private static final long[] PART_BACKOFF = {1000L, 3000L, 9000L};
 
     private final String apiKey;
     private final boolean quiet;
+    /** 并发闸门与限流退避；由 {@link Sync} 在下载前注入 */
+    private volatile Throttle throttle;
+    /** 各候选基址的取件形态探测结果，键是发布根，值是 {@link #SOURCE_WHOLE} 或 {@link #SOURCE_CHUNKS} */
+    private final Map<String, Boolean> sourceShape = new ConcurrentHashMap<>();
     private final Map<String, String> resolved = new ConcurrentHashMap<>();
     /** 清单获取的连接超时；文件下载仍用 {@link #CONNECT_TIMEOUT} */
     private long manifestConnectMs = CONNECT_TIMEOUT;
@@ -46,6 +56,8 @@ final class Downloader {
     private volatile List<Mirrors.Mirror> mirrors = Collections.emptyList();
     /** 清单的发布目录基址（清单地址去掉最后一段），只给「只写新基址」的镜像用 */
     private volatile String publishBase = "";
+    /** 探测某个候选基址是否提供整件时用的探针文件，取自本轮清单里最小的条目 */
+    private volatile String probePath = "";
     /** 本轮有多少个文件是镜像取不到、改用清单地址取到的 */
     private final AtomicInteger mirrorMisses = new AtomicInteger();
     /** 各镜像的连续失败次数；下标与 {@link #mirrors} 对应，值为负表示本轮已放弃 */
@@ -76,6 +88,27 @@ final class Downloader {
     /** 本轮有多少个文件从清单地址取（镜像取不到） */
     int mirrorMisses() {
         return mirrorMisses.get();
+    }
+
+    /** 注入并发闸门与限流退避；不注入时按无闸门处理 */
+    void throttle(Throttle value) {
+        this.throttle = value;
+    }
+
+    /**
+     * 指定探测整件是否可取的探针文件（清单里的相对路径）。
+     *
+     * 镜像只保分片时，它的 files/ 里没有大文件原件。客户端在第一次遇到某个镜像基址时
+     * 用一个小文件探一次，探不到就认定这个基址只提供分片，后续同类地址不再发整件请求。
+     */
+    void probePath(String relativePath) {
+        this.probePath = relativePath == null ? "" : relativePath.trim();
+    }
+
+    /** 某个地址是不是被限流（HTTP 429）打回的 */
+    private static boolean isThrottled(Throwable error) {
+        String message = error == null ? null : error.getMessage();
+        return message != null && message.startsWith("HTTP 429");
     }
 
     /** 清单地址去掉最后一段得到的发布目录基址；不是 http(s) 地址时返回空串 */
@@ -287,6 +320,8 @@ final class Downloader {
         List<Candidate> candidates = mirrorUrls(url);
         IOException last = null;
         try {
+            // 429 的预算单独算：它靠闸门的指数退避消解，给足次数才能真正等到限流过去
+            int throttledAttempts = 0;
             for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
                 try {
                     return downloadOnce(candidates, target, temp, sha1, sha256);
@@ -295,6 +330,21 @@ final class Downloader {
                     throw e;
                 } catch (IOException e) {
                     last = e;
+                    if (isThrottled(e)) {
+                        // 429 交给闸门统一降速，本文件按单独的预算重试
+                        noteThrottled();
+                        if (++throttledAttempts < THROTTLE_ATTEMPTS) {
+                            // 这一次不计入普通尝试次数，退避结束后重来
+                            attempt--;
+                            if (!quiet) {
+                                Log.info(Text.of(Msg.DOWNLOAD_RETRY, throttledAttempts,
+                                        target.getFileName(), describe(e)));
+                            }
+                            awaitThrottle();
+                            continue;
+                        }
+                        throw e;
+                    }
                     if (attempt < DOWNLOAD_ATTEMPTS) {
                         if (!quiet) {
                             Log.info(Text.of(Msg.DOWNLOAD_RETRY, attempt, target.getFileName(),
@@ -336,7 +386,8 @@ final class Downloader {
                 }
                 return downloaded;
             } catch (IOException e) {
-                if (candidate.mirrorIndex >= 0) {
+                // 429 只说明请求太快，不代表这个地址的内容有问题，不计入镜像失效
+                if (candidate.mirrorIndex >= 0 && !isThrottled(e)) {
                     recordMirror(candidate.mirrorIndex, false);
                 }
                 if (!more) {
@@ -354,6 +405,21 @@ final class Downloader {
     /** 从一个地址下载一次；回落到清单地址时记一笔，收尾时汇总 */
     private boolean downloadFrom(String url, Path target, Path temp, String sha1, String sha256,
                                  boolean manifestFallback) throws IOException {
+        Throttle gate = throttle;
+        if (gate != null) {
+            gate.acquire();
+        }
+        try {
+            return downloadFromInner(url, target, temp, sha1, sha256, manifestFallback);
+        } finally {
+            if (gate != null) {
+                gate.release();
+            }
+        }
+    }
+
+    private boolean downloadFromInner(String url, Path target, Path temp, String sha1, String sha256,
+                                      boolean manifestFallback) throws IOException {
         Files.deleteIfExists(temp);
         MessageDigest sha1Digest = digest("SHA-1");
         MessageDigest sha256Digest = digest("SHA-256");
@@ -401,6 +467,7 @@ final class Downloader {
             if (manifestFallback) {
                 mirrorMisses.incrementAndGet();
             }
+            noteSucceeded();
             if (!quiet) {
                 Log.info("[down] " + target);
             }
@@ -413,8 +480,11 @@ final class Downloader {
     /**
      * 下载一个文件，按候选地址逐个判断取整件还是分片。
      *
-     * entry 为空时与 {@link #download(String, Path, String, String)} 完全相同。否则镜像候选里
-     * 命中整件源的取原件，其余从各自的发布根取片；分片候选全部失败后用清单里的原地址整件兜底。
+     * entry 为空时与 {@link #download(String, Path, String, String)} 完全相同。否则：
+     *
+     * - 命中整件源（例如主站）的候选按原地址取整件；
+     * - 其余候选只要索引里有分片描述就直接按片取，不再先发一次注定 403 的整件请求；
+     * - 分片候选全部失败后用清单里的原地址整件兜底。
      */
     boolean download(ChunkIndex.Entry entry, String url, Path target, String sha1, String sha256)
             throws IOException {
@@ -433,6 +503,9 @@ final class Downloader {
         Files.createDirectories(target.toAbsolutePath().normalize().getParent());
         Path temp = target.resolveSibling(target.getFileName().toString() + ".part");
         List<Candidate> candidates = mirrorUrls(url);
+        IOException lastCandidateError = null;
+        // 429 的预算按文件算：闸门已经把它降到低并发，这里给足次数等到限流过去
+        int throttledAttempts = 0;
         try {
             for (int position = 0; position < candidates.size(); position++) {
                 Candidate candidate = candidates.get(position);
@@ -441,18 +514,31 @@ final class Downloader {
                 }
                 boolean more = position + 1 < candidates.size();
                 boolean manifestFallback = !more && candidates.size() > 1;
-                boolean whole = entry.owner().isWholeFile(candidate.url);
                 try {
-                    boolean downloaded = whole
-                            ? downloadFrom(candidate.url, target, temp, sha1, sha256, manifestFallback)
-                            : downloadChunked(entry, candidate.url, target, temp, sha1, sha256,
-                                    manifestFallback);
+                    boolean downloaded = fetch(entry, candidate.url, target, temp, sha1, sha256,
+                            manifestFallback);
                     if (candidate.mirrorIndex >= 0) {
                         recordMirror(candidate.mirrorIndex, true);
                     }
                     return downloaded;
                 } catch (IOException e) {
-                    // 片缺失、哈希不符、403/451 这类都换下一个候选：分片布局只有镜像才提供
+                    // 片缺失、哈希不符、403/451 这类都换下一个候选：分片布局只有镜像才提供。
+                    // 429 只说明请求太快，不代表这个地址的内容有问题，不计入镜像失效。
+                    lastCandidateError = e;
+                    if (isThrottled(e)) {
+                        noteThrottled();
+                        if (++throttledAttempts < THROTTLE_ATTEMPTS) {
+                            // 同一个候选重来，不换地址：换个地址一样会被限流
+                            position--;
+                            if (!quiet) {
+                                Log.info(Text.of(Msg.DOWNLOAD_RETRY, throttledAttempts,
+                                        target.getFileName(), describe(e)));
+                            }
+                            awaitThrottle();
+                            continue;
+                        }
+                        throw e;
+                    }
                     if (candidate.mirrorIndex >= 0) {
                         recordMirror(candidate.mirrorIndex, false);
                     }
@@ -471,6 +557,35 @@ final class Downloader {
             return downloadFrom(url, target, temp, sha1, sha256, false);
         } finally {
             Files.deleteIfExists(temp);
+        }
+    }
+
+    /**
+     * 从一个候选地址取这个文件，**索引优先**。
+     *
+     * 命中整件源（例如主站）的候选照旧按原地址整件取。其余候选只要索引里有这个文件的
+     * 分片描述，就直接按片取：镜像可以只保分片（大文件原件根本放不上去），
+     * 先发一次整件请求只会拿到注定失败的 403。
+     *
+     * 按片取失败（索引过期、片不全、镜像没同步到）才回头试整件，保证索引不可靠时
+     * 行为仍与没有分片时一致。
+     */
+    private boolean fetch(ChunkIndex.Entry entry, String candidateUrl, Path target, Path temp,
+                          String sha1, String sha256, boolean manifestFallback) throws IOException {
+        if (entry.owner().isWholeFile(candidateUrl)) {
+            return downloadFrom(candidateUrl, target, temp, sha1, sha256, manifestFallback);
+        }
+        try {
+            return downloadChunked(entry, candidateUrl, target, temp, sha1, sha256, manifestFallback);
+        } catch (IOException e) {
+            if (isThrottled(e)) {
+                // 429 是「请求太快」，与分片布局无关：交给上层按预算退避重来，不改试整件
+                throw e;
+            }
+            if (!quiet) {
+                Log.info(Text.of(Msg.CHUNK_LAYOUT_UNAVAILABLE_FALLBACK, candidateUrl, describe(e)));
+            }
+            return downloadFrom(candidateUrl, target, temp, sha1, sha256, manifestFallback);
         }
     }
 
@@ -526,33 +641,70 @@ final class Downloader {
         if (manifestFallback) {
             mirrorMisses.incrementAndGet();
         }
+        noteSucceeded();
         if (!quiet) {
             Log.info("[down] " + target);
         }
         return true;
     }
 
-    /** 取一片；429 与瞬时 I/O 对同一片至多补试一次，长度或哈希不符换候选 */
+    /**
+     * 取一片，失败按指数退避重试。
+     *
+     * 弱网与限流下 8 MiB 的分片失败概率不低，只补试一次不够；这里按 1 / 3 / 9 秒
+     * 重试至多 {@link #PART_ATTEMPTS} 次（含首次），仍失败才把这个候选判为不可用。
+     * 长度或哈希不符属于内容不对，重试没有意义，直接换候选。
+     */
     private byte[] readPart(String url, ChunkIndex.Part part) throws IOException {
         IOException last = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 1; attempt <= PART_ATTEMPTS; attempt++) {
             try {
                 return readPartOnce(url, part);
             } catch (IOException e) {
-                if (attempt > 0 || e instanceof VerifyException) {
+                if (e instanceof VerifyException) {
                     throw e;
                 }
                 last = e;
-                if (!quiet) {
-                    Log.info(Text.of(Msg.CHUNK_PART_RETRY, part.number, describe(e)));
+                if (isThrottled(e)) {
+                    // 429 已经由闸门统一降速，这里不再叠加自己的等待
+                    noteThrottled();
                 }
-                sleep(1000L);
+                if (attempt >= PART_ATTEMPTS) {
+                    break;
+                }
+                long wait = PART_BACKOFF[Math.min(attempt - 1, PART_BACKOFF.length - 1)];
+                if (!quiet) {
+                    Log.info(Text.of(Msg.CHUNK_PART_RETRY, part.number, wait / 1000.0, attempt + 1,
+                            describe(e)));
+                }
+                sleep(wait);
+                if (isThrottled(e)) {
+                    awaitThrottle();
+                }
             }
+        }
+        if (!quiet) {
+            Log.info(Text.of(Msg.CHUNK_PART_EXHAUSTED, part.number, PART_ATTEMPTS,
+                    describe(last)));
         }
         throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
     }
 
-    private static byte[] readPartOnce(String url, ChunkIndex.Part part) throws IOException {
+    private byte[] readPartOnce(String url, ChunkIndex.Part part) throws IOException {
+        Throttle gate = throttle;
+        if (gate != null) {
+            gate.acquire();
+        }
+        try {
+            return readPartOnceInner(url, part);
+        } finally {
+            if (gate != null) {
+                gate.release();
+            }
+        }
+    }
+
+    private static byte[] readPartOnceInner(String url, ChunkIndex.Part part) throws IOException {
         URLConnection connection = open(url, Collections.<String, String>emptyMap(), false);
         ByteArrayOutputStream out = new ByteArrayOutputStream(
                 (int) Math.min(part.size, 1024L * 1024L));
@@ -809,6 +961,37 @@ final class Downloader {
             }
         }
         return connection;
+    }
+
+    /** 把一次限流告诉闸门；没有闸门时什么也不做 */
+    private void noteThrottled() {
+        Throttle gate = throttle;
+        if (gate != null) {
+            gate.throttled();
+        }
+    }
+
+    /** 等闸门的退避结束（取一个许可再立刻归还，语义上就是「排队等过这一波」） */
+    private void awaitThrottle() {
+        Throttle gate = throttle;
+        if (gate == null) {
+            return;
+        }
+        try {
+            gate.acquire();
+        } catch (IOException e) {
+            return;
+        } finally {
+            gate.release();
+        }
+    }
+
+    /** 记一次成功，供闸门逐步恢复并发 */
+    private void noteSucceeded() {
+        Throttle gate = throttle;
+        if (gate != null) {
+            gate.succeeded();
+        }
     }
 
     /** 按 Content-Encoding 套上解压流；服务端没压缩时原样返回 */

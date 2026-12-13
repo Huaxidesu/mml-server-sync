@@ -1830,6 +1830,9 @@ final class Sync {
             return 0;
         }
         int threads = Math.max(1, Math.min(options.threads, tasks.size()));
+        // 闸门按配置的并发数开，不与任务数取小：任务少时也该允许限流降档后恢复回原值
+        Throttle gate = new Throttle(Math.max(1, options.threads), options.quiet);
+        downloader.throttle(gate);
         ExecutorService pool = Executors.newFixedThreadPool(threads, runnable -> {
             Thread thread = new Thread(runnable, "mml-server-sync-download");
             thread.setDaemon(true);
@@ -1886,6 +1889,12 @@ final class Sync {
                 } catch (IOException ignored) {
                     // 删不掉只是留个临时文件，下次同步会覆盖
                 }
+            }
+            downloader.throttle(null);
+            // 限流汇总：没有限流就不打，免得每轮多一行噪声
+            if (gate.throttleCount() > 0) {
+                info(Text.of(Msg.THROTTLE_SUMMARY, gate.throttleCount(), gate.throttleDrops(),
+                        gate.currentLimit(), gate.initialLimit()));
             }
         }
         return finished.get();

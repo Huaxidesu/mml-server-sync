@@ -82,6 +82,26 @@ build/release/mml-server-sync-1.5.2.jar
 - 发布顺序：先让客户端升到能读索引的版本（1.12.0），再上传片并等镜像同步，
   最后发布同一提交里的 `server.json`、`.sha1` 与 `.chunks.json`。
 - 回退：关闭对应端的 `enabled`，以更高 `PackVersion` 生成普通清单并发布空索引。
+
+### 镜像只保分片的发布形态
+
+镜像仓库有单文件上限时（Gitee 免费版 50 MB），大文件原件放不上去。这种镜像不必复制
+`files/` 里的大文件，**只放 `<清单>.chunks.json` 与 `chunks/` 即可**：
+
+```bash
+# 在发布仓库根执行，把两端的分片布局同步到镜像工作副本
+rsync -av --delete desktop/server.json.chunks.json desktop/chunks/ \
+      /path/to/mirror-repo/desktop/
+rsync -av --delete mobile/server.json.chunks.json mobile/chunks/ \
+      /path/to/mirror-repo/mobile/
+```
+
+客户端按「索引优先」取件：只要索引里有分片描述，除整件源之外的候选一律直接按片取，
+不会先发一次注定 403 的整件请求。镜像上缺 `files/` 里的原件不影响同步。
+
+镜像上 `chunks/` 只需保留**当前索引引用**的目录。片目录名就是整件的 SHA-256，
+新版本模组只会产生新目录，旧目录不再被引用即可删除；导出器每次收尾会列出
+「新增分片目录」与「可删除的过期分片目录」，按提示清理后重新推送，避免仓库体积只增不减。
 ## 自更新
 
 启动时检查索引（默认 `https://www.coloryr.com/mml-server-sync/index.json`，与 jar 放在

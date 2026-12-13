@@ -160,21 +160,13 @@ final class ChunkIndex {
         if (!validPublishBase(publishBase)) {
             return null;
         }
-        List<String> sources = new ArrayList<String>();
-        List<Object> rawSources = Json.list(root.get("WholeFileSources"));
-        if (rawSources != null) {
-            for (Object item : rawSources) {
-                if (item instanceof String && !((String) item).trim().isEmpty()) {
-                    sources.add(((String) item).trim());
-                }
-            }
-        }
+        List<String> sources = readSources(root, "WholeFileSources");
         Map<String, Object> rawFiles = Json.map(root.get("Files"));
         if (rawFiles == null || rawFiles.isEmpty()) {
             return null;
         }
         Map<String, Entry> parsed = new LinkedHashMap<String, Entry>();
-        ChunkIndex index = new ChunkIndex(publishBase, Collections.unmodifiableList(sources), parsed);
+        ChunkIndex index = new ChunkIndex(publishBase, sources, parsed);
         for (Map.Entry<String, Object> pair : rawFiles.entrySet()) {
             String path = pair.getKey();
             if (knownPaths == null || !knownPaths.contains(path)) {
@@ -190,6 +182,20 @@ final class ChunkIndex {
             return null;
         }
         return index;
+    }
+
+    /** 读一份源列表字段；缺省、非数组或全是空串都得到空列表 */
+    private static List<String> readSources(Map<String, Object> root, String key) {
+        List<String> out = new ArrayList<String>();
+        List<Object> raw = Json.list(root.get(key));
+        if (raw != null) {
+            for (Object item : raw) {
+                if (item instanceof String && !((String) item).trim().isEmpty()) {
+                    out.add(((String) item).trim());
+                }
+            }
+        }
+        return Collections.unmodifiableList(out);
     }
 
     private static boolean validPublishBase(String value) {
